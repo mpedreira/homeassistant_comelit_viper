@@ -33,6 +33,35 @@ _NULL = bytes([0x00])
 _MSG_COMMAND = 0xabcd
 _MSG_END = 0x01ef
 _CSP_RELEASE = 0x0E  # CSP message type byte (payload[1]); payload[2] = cause
+# Other CSP message types (libvipcomelit.so csp_send_*)
+_CSP_START = 0x01
+_CSP_CAPAB = 0x03
+_CSP_CONNECT = 0x0C
+_CSP_MEDIAREQ = 0x11
+# Video channel id used by the app on the tunnel ("RTPC" + "26").
+# RTP video frames arrive with this value as req_id.
+_VIDEO_CHANNEL_ID = struct.unpack("<H", b"26")[0]
+_UNIT_CAPAB = 0x07  # AUDIO_DST | AUDIO_SRC | VIDEO_DST, as the app
+
+
+def _logaddr(address: str) -> bytes:
+    """10-byte CSP logical address: ASCII, zero padded."""
+    raw = address.encode("ascii")[:10]
+    return raw + bytes(10 - len(raw))
+
+
+class _CtpConn:
+    """Sequence state of one CTP connection we send data frames on."""
+
+    def __init__(self, conn_id: int) -> None:
+        rnd = random.SystemRandom()
+        self.conn_id = conn_id
+        self.seq = rnd.randint(0x01, 0xFD)
+        self.ack = rnd.randint(0x01, 0xFD)
+        self.first = True
+
+    def matches(self, conn: int) -> bool:
+        return conn in (self.conn_id, self.conn_id ^ 0x8000)
 
 
 class ComelitError(Exception):
@@ -325,7 +354,7 @@ class IconaBridgeClient:
         if body_len > 0:
             try:
                 body = await asyncio.wait_for(
-                    self._reader.readexactly(body_len), timeout=timeout
+                    self._reader.readexactly(body_len), timeout=max(timeout, 5.0)
                 )
             except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError) as exc:
                 _LOGGER.warning("Read body error: %s", exc)
@@ -682,3 +711,195 @@ class IconaBridgeClient:
             )
         # Do NOT close CTPP channel explicitly (matches TypeScript reference behaviour)
         return received
+
+    # ------------------------------------------------------------------
+    # Video capture
+    # ------------------------------------------------------------------
+
+    def _ctp_data_msg(
+        self, req_id: int, conn: _CtpConn, payload: bytes, src: bytes, dst: bytes
+    ) -> bytes:
+        """CTP data frame (flags 0xC0 for the first frame, 0x40 afterwards)."""
+        flags = 0xC0 if conn.first else 0x40
+        conn.first = False
+        frame = (
+            bytes([flags, 0x18])
+            + struct.pack(">H", conn.conn_id)
+            + bytes([conn.seq, conn.ack])
+            + struct.pack(">H", len(payload))
+            + payload
+            + bytes(-len(payload) % 4)
+            + b"\xff\xff\xff\xff"
+            + src
+            + dst
+        )
+        conn.seq = (conn.seq + 1) & 0xFF
+        return self._make_binary_packet(req_id, frame)
+
+    @staticmethod
+    def _video_mediareq(width: int, height: int, fps: int) -> bytes:
+        """CSP MEDIAREQ for video on channel "26" (csp_send_mediareq26)."""
+        return (
+            bytes([0x00, _CSP_MEDIAREQ, 0x14, 0x32])
+            + bytes(4)
+            + b"26"
+            + b"\xff\xff"
+            + bytes(4)
+            + struct.pack("<HHHH", width, height, width, height)
+            + bytes([fps, 0x00])
+        )
+
+    async def capture_video(
+        self,
+        vip_apt: str,
+        vip_sub: int,
+        door_apt: str,
+        mode: str = "self",
+        duration: float = 3.0,
+        wait_call: float = 20.0,
+        width: int = 800,
+        height: int = 480,
+        fps: int = 16,
+        **_kwargs,
+    ) -> list[bytes]:
+        """
+        Receive RTP/H.264 video from the entrance panel and return the packets.
+
+        mode="self": self-ignition. Place a camera call to the panel
+            (CSP START40, as the official app's "view camera"), wait for
+            CONNECT, request video, then RELEASE. Works when nobody is calling.
+        mode="ring" (experimental, not yet verified with a real call):
+            wait up to `wait_call` seconds for the panel's incoming
+            call (CSP START on a new connection) and request video on it
+            without answering, so the other monitors/phones keep ringing.
+
+        Raises ComelitProtocolError if the panel refuses or sends no video.
+        """
+        if mode not in ("self", "ring"):
+            raise ValueError(f"unknown capture mode {mode!r}")
+
+        me = _logaddr(f"{vip_apt}{vip_sub}")
+        panel = _logaddr(door_apt)
+        ids = CtpIds.random() if self._random_ctp_ids else CtpIds.fixed()
+        ctpp_id = await self._open_channel("CTPP", f"{vip_apt}{vip_sub}")
+
+        # Register on connection A (same as open_door)
+        await self._write(self._unknown_open_door_msg(ctpp_id, vip_apt, vip_sub, ids))
+        await self._ctp_exchange(
+            ctpp_id, (ids.conn_a,), "register", deadline=2.0, quiet=0.0
+        )
+
+        loop = asyncio.get_running_loop()
+        call: Optional[_CtpConn] = None
+        if mode == "self":
+            call = _CtpConn(ids.conn_b & 0x7FFF)
+            start = (
+                bytes([0x00, _CSP_START])
+                + me
+                + panel
+                + bytes([0x01, 0x20])
+                + struct.pack("<I", random.getrandbits(32))
+                + me
+                + bytes([_UNIT_CAPAB, 0x00])
+            )
+            await self._write(self._ctp_data_msg(ctpp_id, call, start, me, panel))
+            connect_deadline = loop.time() + 6.0
+        else:
+            connect_deadline = loop.time() + wait_call
+
+        packets: list[bytes] = []
+        video_requested = False
+        video_deadline: Optional[float] = None
+        released: Optional[int] = None
+
+        async def request_video() -> None:
+            nonlocal video_requested, video_deadline
+            video_requested = True
+            await self._write(self._make_channel_open_packet(_VIDEO_CHANNEL_ID, "RTPC"))
+            await self._write(
+                self._ctp_data_msg(
+                    ctpp_id, call, self._video_mediareq(width, height, fps), me, panel
+                )
+            )
+            video_deadline = loop.time() + duration + 1.0
+
+        try:
+            while True:
+                end = video_deadline if video_deadline else connect_deadline
+                remaining = end - loop.time()
+                if remaining <= 0:
+                    break
+                resp = await self._read_response(timeout=min(remaining, 1.0), silent=True)
+                if resp is None:
+                    continue
+                if resp.get("req_id") == _VIDEO_CHANNEL_ID and resp.get("body"):
+                    packets.append(resp["body"])
+                    continue
+                rx = self._parse_ctp(resp.get("body", b""))
+                if rx is None:
+                    continue
+                payload = rx["payload"]
+                if not rx["flags"] & 0x40:
+                    continue  # pure ack
+
+                if call is None and len(payload) > 1 and payload[1] == _CSP_START:
+                    # Incoming call from the panel (ring mode): reply on its conn
+                    call = _CtpConn(rx["conn"])
+                    call.first = False
+                    panel = rx["addr1"]  # the calling panel
+                    _LOGGER.debug("Incoming call on conn %04x: %s", rx["conn"], payload.hex())
+
+                target = None
+                if call is not None and call.matches(rx["conn"]):
+                    target = call
+                    call.ack = (rx["seq"] + 1) & 0xFF
+                    call.seq = rx["ack"]
+                    await self._write(self._ctp_ack_msg(ctpp_id, call.conn_id, rx))
+                elif rx["conn"] in (ids.conn_a, ids.conn_a ^ 0x8000):
+                    await self._write(self._ctp_ack_msg(ctpp_id, ids.conn_a, rx))
+                    continue
+                else:
+                    continue
+
+                kind = payload[1] if len(payload) > 1 else None
+                _LOGGER.debug("capture %s: CSP %s %s", mode, kind, payload.hex())
+                if kind == _CSP_RELEASE:
+                    released = payload[2] if len(payload) > 2 else 0
+                    break
+                if target is not None and not video_requested:
+                    if mode == "self" and kind == _CSP_CONNECT:
+                        await request_video()
+                    elif mode == "ring" and kind == _CSP_START:
+                        capab = bytes([0x00, _CSP_CAPAB, _UNIT_CAPAB, 0x00]) + bytes(4)
+                        await self._write(
+                            self._ctp_data_msg(ctpp_id, call, capab, me, panel)
+                        )
+                        await request_video()
+        finally:
+            if call is not None and released is None and mode == "self":
+                try:
+                    await self._write(
+                        self._ctp_data_msg(
+                            ctpp_id, call, bytes([0x00, _CSP_RELEASE, 0x00]), me, panel
+                        )
+                    )
+                    await self._ctp_exchange(
+                        ctpp_id, (call.conn_id,), "release", deadline=1.0, quiet=0.3
+                    )
+                except ComelitError:
+                    pass
+
+        if not packets:
+            if call is None:
+                raise ComelitProtocolError(
+                    "No incoming call from the entrance panel "
+                    f"within {wait_call:.0f} s"
+                )
+            if released is not None:
+                raise ComelitProtocolError(
+                    f"Entrance panel ended the call (release cause 0x{released:02x}) "
+                    "before sending video"
+                )
+            raise ComelitProtocolError("Entrance panel sent no video")
+        _LOGGER.info("Captured %d video packets (%s mode)", len(packets), mode)
+        return packets

@@ -1,4 +1,4 @@
-"""Button platform for Comelit VIPER — door unlock."""
+"""Button platform for Comelit VIPER — door unlock and camera snapshot."""
 from __future__ import annotations
 
 import logging
@@ -7,12 +7,12 @@ from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .client import ComelitError
-from .const import DOMAIN
+from .const import MODE_SELF
 from .coordinator import ComelitViperCoordinator
+from .entity import device_info
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -24,7 +24,12 @@ async def async_setup_entry(
 ) -> None:
     """Set up Comelit VIPER button entities."""
     coordinator: ComelitViperCoordinator = entry.runtime_data
-    async_add_entities([ComelitDoorButton(coordinator, entry)])
+    async_add_entities(
+        [
+            ComelitDoorButton(coordinator, entry),
+            ComelitSnapshotButton(coordinator, entry),
+        ]
+    )
 
 
 class ComelitDoorButton(ButtonEntity):
@@ -39,12 +44,7 @@ class ComelitDoorButton(ButtonEntity):
     ) -> None:
         self._coordinator = coordinator
         self._attr_unique_id = f"{entry.entry_id}_open_door"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)},
-            name=f"Comelit {coordinator.host}",
-            manufacturer="Comelit",
-            model="VIPER Video Intercom",
-        )
+        self._attr_device_info = device_info(coordinator, entry)
 
     async def async_press(self) -> None:
         """Handle button press — open the door."""
@@ -52,3 +52,25 @@ class ComelitDoorButton(ButtonEntity):
             await self._coordinator.async_open_door()
         except ComelitError as exc:
             raise HomeAssistantError(f"Failed to open door: {exc}") from exc
+
+
+class ComelitSnapshotButton(ButtonEntity):
+    """Button that turns the panel camera on and stores a snapshot."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "snapshot"
+    _attr_icon = "mdi:camera"
+
+    def __init__(
+        self, coordinator: ComelitViperCoordinator, entry: ConfigEntry
+    ) -> None:
+        self._coordinator = coordinator
+        self._attr_unique_id = f"{entry.entry_id}_snapshot"
+        self._attr_device_info = device_info(coordinator, entry)
+
+    async def async_press(self) -> None:
+        """Capture a snapshot with the panel camera (self-ignition)."""
+        try:
+            await self._coordinator.async_snapshot(mode=MODE_SELF)
+        except ComelitError as exc:
+            raise HomeAssistantError(f"Snapshot failed: {exc}") from exc

@@ -1,79 +1,81 @@
-# Comelit Doorbell - Telegram Notification with Snapshot
+# Comelit doorbell -> snapshot -> Telegram
 #
-# HOW TO USE:
-#   1. Find the correct entity_id for the doorbell sensor:
-#      HA -> Developer Tools -> States -> search "comelit"
-#      It is usually named binary_sensor.comelit_*_call or similar.
-#      Update the trigger entity_id below.
+# The integration provides:
+#   action  comelit_viper.snapshot
+#     mode: auto | self | ring   (default auto)
+#       self  turn the panel camera on, nobody needs to ring
+#       ring  (EXPERIMENTAL, not yet verified with a real call) take the
+#             video of the call that is ringing, without answering
+#             it (phones and monitors keep ringing)
+#       auto  self, falling back to ring if the panel is busy
+#     duration_seconds: 3        seconds of video to record
+#     clip: false                also save an MP4 next to the JPEG
+#     wait_call_seconds: 20      ring mode: how long to wait for the call
+#   event   comelit_viper_snapshot_ready
+#     media_path, clip_path, mode, door, taken_at
+#   event   comelit_viper_snapshot_failed
+#     mode, error
+#   entity  image.comelit_<host>_last_snapshot   (last JPEG)
+#   entity  button.comelit_<host>_take_snapshot  (self mode)
 #
-#   2. Add to your configuration.yaml (then restart HA):
+# Files are written to <media>/comelit/ (usually /media/comelit/), plus a
+# copy of the latest one as last.jpg. If telegram_bot refuses the path,
+# add the folder to allowlist_external_dirs in configuration.yaml:
 #
-#        shell_command:
-#          comelit_snapshot: >
-#            python3 /root/homeassistant/scripts/snapshot.py
-#            --output /tmp/doorbell.jpg
-#            --timeout 10
+#   homeassistant:
+#     allowlist_external_dirs:
+#       - /media
 #
-#   3. Set up a Telegram bot via @BotFather and add to secrets.yaml:
-#        telegram_bot_token: "123456:ABCDEF..."
-#        telegram_chat_id: 123456789
-#
-#   4. Add to configuration.yaml if Telegram not yet configured:
-#
-#        telegram_bot:
-#          - platform: polling
-#            api_key: !secret telegram_bot_token
-#            allowed_chat_ids:
-#              - !secret telegram_chat_id
-#
-#        notify:
-#          - platform: telegram
-#            name: telegram
-#            chat_id: !secret telegram_chat_id
-#
-#   5. Install ffmpeg on the HA server: apt install ffmpeg
-#
-#   6. Copy snapshot.py to the HA server:
-#        scp scripts/snapshot.py root@10.168.168.44:/root/homeassistant/scripts/snapshot.py
+# ---------------------------------------------------------------------------
+# 1) Someone rings: MacroDroid sees the Comelit notification and calls the
+#    webhook. Capture the video of that call.
+# ---------------------------------------------------------------------------
+- alias: Comelit - snapshot when the doorbell rings
+  triggers:
+    - trigger: webhook
+      webhook_id: comelit_ring          # use the id MacroDroid calls
+      allowed_methods: [POST, PUT]
+      local_only: true
+  actions:
+    - action: comelit_viper.snapshot
+      data:
+        mode: ring
+        duration_seconds: 5
+        clip: true
+  mode: single
 
-alias: "Doorbell - Telegram notification with snapshot"
-description: >
-  When someone rings the Comelit doorbell, runs a snapshot script
-  and sends a Telegram message + photo.
+# ---------------------------------------------------------------------------
+# 2) Send every snapshot to Telegram (same idea as the Blink LiveView one)
+# ---------------------------------------------------------------------------
+- alias: Comelit - snapshot -> Telegram
+  triggers:
+    - trigger: event
+      event_type: comelit_viper_snapshot_ready
+  actions:
+    - action: telegram_bot.send_photo
+      data:
+        file: "{{ trigger.event.data.media_path }}"
+        caption: >-
+          {{ 'Llaman al portero' if trigger.event.data.mode == 'ring'
+             else 'Cámara del portero' }} ({{ trigger.event.data.door }})
+    - if:
+        - condition: template
+          value_template: "{{ trigger.event.data.clip_path is not none }}"
+      then:
+        - action: telegram_bot.send_video
+          data:
+            file: "{{ trigger.event.data.clip_path }}"
+  mode: queued
 
-trigger:
-  # Primary trigger: doorbell call sensor from comelit_intercom integration.
-  # VERIFY the entity_id in HA -> Developer Tools -> States.
-  - platform: state
-    entity_id: binary_sensor.comelit_intercom_call
-    to: "on"
-
-condition: []
-
-action:
-  # Step 1: Run the snapshot script (non-blocking via shell_command).
-  # snapshot.py connects to the device and saves /tmp/doorbell.jpg.
-  # If no call is active, the script exits with code 1 (automation continues).
-  - service: shell_command.comelit_snapshot
-    data: {}
-
-  # Step 2: Wait a few seconds for ffmpeg to finish writing the JPEG.
-  - delay: "00:00:03"
-
-  # Step 3: Send Telegram text message.
-  - service: telegram_bot.send_message
-    data:
-      target: !secret telegram_chat_id
-      message: "\U0001f6aa Alguien en la puerta!"
-
-  # Step 4: Send snapshot photo (if snapshot.py succeeded and file exists).
-  # If /tmp/doorbell.jpg does not exist, this step will log a warning but
-  # the automation will not fail.
-  - service: telegram_bot.send_photo
-    data:
-      target: !secret telegram_chat_id
-      file: /tmp/doorbell.jpg
-      caption: "Entrada - {{ now().strftime('%H:%M:%S') }}"
-
-mode: single
-max_exceeded: silent
+# ---------------------------------------------------------------------------
+# 3) Optional: tell me when a capture failed
+# ---------------------------------------------------------------------------
+- alias: Comelit - snapshot failed
+  triggers:
+    - trigger: event
+      event_type: comelit_viper_snapshot_failed
+  actions:
+    - action: telegram_bot.send_message
+      data:
+        message: "Portero: no se pudo capturar la imagen ({{ trigger.event.data.error }})"
+  mode: queued

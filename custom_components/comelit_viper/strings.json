@@ -35,6 +35,42 @@
     "button": {
       "open_door": {
         "name": "Open Door"
+      },
+      "snapshot": {
+        "name": "Take snapshot"
+      }
+    },
+    "image": {
+      "last_snapshot": {
+        "name": "Last snapshot"
+      }
+    }
+  },
+  "services": {
+    "snapshot": {
+      "name": "Take snapshot",
+      "description": "Capture a JPEG (and optionally an MP4 clip) from the entrance panel camera. Fires comelit_viper_snapshot_ready with the file paths.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Intercom",
+          "description": "Config entry to use. Only needed with more than one intercom."
+        },
+        "mode": {
+          "name": "Mode",
+          "description": "self: turn the panel camera on (nobody needs to ring). ring (experimental): take the video of the call that is ringing, without answering it. auto: self, falling back to ring if the panel is busy."
+        },
+        "duration_seconds": {
+          "name": "Duration",
+          "description": "Seconds of video to record."
+        },
+        "clip": {
+          "name": "Save clip",
+          "description": "Also save an MP4 clip next to the JPEG."
+        },
+        "wait_call_seconds": {
+          "name": "Wait for call",
+          "description": "In ring mode, how long to wait for the incoming call."
+        }
       }
     }
   }

@@ -2,6 +2,11 @@
 """
 Comelit VIPER snapshot capture.
 
+DEPRECATED: superseded by the comelit_viper.snapshot action of the
+integration (modes "self" and "ring"). This script treats the panel's reply
+to its own registration as an "active call" and builds CTP headers with
+fixed values, so it is kept only as a reference of the original capture.
+
 Connects to the device during an ACTIVE doorbell call (someone ringing)
 and captures one JPEG frame from the entrance camera.
 
