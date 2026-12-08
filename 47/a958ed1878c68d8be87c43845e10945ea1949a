@@ -1,0 +1,45 @@
+automations/doorbell_telegram.yaml
+  s_edbbdcb7c26463::t_b6eae2c5a242e4 1,3-19,21-23,25-27,29-45,47-68,70-81
+custom_components/comelit_viper/__init__.py
+  s_edbbdcb7c26463::t_12b776ef6bb46e 4-6,8-16,18-19,22-82
+custom_components/comelit_viper/button.py
+  s_edbbdcb7c26463::t_ea89e77094ee11 1,13,15,27-32,47,55-76
+custom_components/comelit_viper/client.py
+  s_edbbdcb7c26463::t_e8f1f2c3b95ef4 36-64,357,714-905
+custom_components/comelit_viper/const.py
+  s_edbbdcb7c26463::t_a8f017a432580f 4-12
+custom_components/comelit_viper/entity.py
+  s_edbbdcb7c26463::t_ecd2bc333daa0d 1-16
+custom_components/comelit_viper/image.py
+  s_edbbdcb7c26463::t_847670ab50c72b 1-55
+custom_components/comelit_viper/manifest.json
+  s_edbbdcb7c26463::t_c3fe55cda6aa34 4-6,8-10,15
+custom_components/comelit_viper/media.py
+  s_edbbdcb7c26463::t_39e10e9fa341ab 1-88
+custom_components/comelit_viper/services.yaml
+  s_edbbdcb7c26463::t_b965cea63e07a9 1-32
+custom_components/comelit_viper/strings.json
+  s_edbbdcb7c26463::t_83b00c68d0ad98 38-73
+custom_components/comelit_viper/translations/en.json
+  s_edbbdcb7c26463::t_edff9a62a937f4 38-73
+scripts/snapshot.py
+  s_edbbdcb7c26463::t_2eff2ce1d39de7 5-9
+custom_components/comelit_viper/coordinator.py
+  s_edbbdcb7c26463::t_bf7568d2471735 6-9,13-14,23-31,35-48,52,54-57,62,68-69,71-73,75-90,112,115,123-249
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "47a958ed1878c68d8be87c43845e10945ea1949a",
+  "prompts": {},
+  "sessions": {
+    "s_edbbdcb7c26463": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "341af587-b288-4a58-9464-5f12922bf82d",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Manuel Pedreira Antón <manuelpa@inditex.com>"
+    }
+  }
+}
