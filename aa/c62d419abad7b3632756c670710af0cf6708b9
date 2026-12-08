@@ -1,0 +1,31 @@
+custom_components/comelit_viper/client.py
+  s_edbbdcb7c26463::t_c5c8cbdbfa5de7 35,112-114,362,486-497,499-513,515-519,523-528,560-604,617,619-622,624,626-629,635,637,639-640,642-643,647-650,652-660,663-674,676-681,684
+scripts/healthcheck.py
+  s_60f502a8c99f3d::t_3a66dbdb317f14 1-112
+custom_components/comelit_viper/manifest.json
+  s_edbbdcb7c26463::t_b442a48adce7fd 10
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "aac62d419abad7b3632756c670710af0cf6708b9",
+  "prompts": {},
+  "sessions": {
+    "s_60f502a8c99f3d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c293342e-88a4-4fe6-99c0-39b6aa05f3c8",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Manuel Pedreira Antón <manuelpa@inditex.com>"
+    },
+    "s_edbbdcb7c26463": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "341af587-b288-4a58-9464-5f12922bf82d",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Manuel Pedreira Antón <manuelpa@inditex.com>"
+    }
+  }
+}
