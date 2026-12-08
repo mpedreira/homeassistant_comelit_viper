@@ -20,7 +20,9 @@ Binary door packets (createBinaryPacketFromBuffers):
 import asyncio
 import json
 import logging
+import random
 import struct
+from dataclasses import dataclass
 from typing import Optional
 
 _LOGGER = logging.getLogger(__name__)
@@ -98,6 +100,49 @@ def extract_door_config(config: dict) -> Optional[dict]:
     return None
 
 
+@dataclass(frozen=True)
+class CtpIds:
+    """
+    Identifiers used in the CTP frame header of one door-open session.
+
+    CTP header (from libvipcomelit.so, Comelit app 7.5.2):
+        [flags][0x18][conn_id BE2][our_seq][peer_seq][payload_len BE2]
+
+    conn_a is the "registration" connection (connect + acks),
+    conn_b the connection that carries the open-door command.
+    Acks on conn_a use seq_a + 1 on both bytes, which is the relation the
+    original captured values (2B 73 -> 2C 74) have.
+    """
+
+    conn_a: int
+    seq_a: tuple[int, int]
+    conn_b: int
+    seq_b: tuple[int, int]
+
+    @classmethod
+    def fixed(cls) -> "CtpIds":
+        """Values captured by comelit-client (used before v0.3)."""
+        return cls(0x5C8B, (0x2B, 0x73), 0x70AB, (0x29, 0x9F))
+
+    @classmethod
+    def random(cls) -> "CtpIds":
+        """Fresh identifiers per session, like the official app does."""
+        rnd = random.SystemRandom()
+
+        def conn(avoid: int = -1) -> int:
+            while True:
+                value = rnd.randint(0x0101, 0xFEFE)
+                if value != avoid:
+                    return value
+
+        def seq() -> tuple[int, int]:
+            # stay below 0xFF so the +1 used by acks never wraps
+            return (rnd.randint(0x01, 0xFD), rnd.randint(0x01, 0xFD))
+
+        conn_a = conn()
+        return cls(conn_a, seq(), conn(avoid=conn_a), seq())
+
+
 class IconaBridgeClient:
     """
     Async TCP client for the Comelit VIPER / ICONA bridge protocol.
@@ -113,12 +158,20 @@ class IconaBridgeClient:
         await client.disconnect()
     """
 
-    def __init__(self, host: str, port: int = ICONA_BRIDGE_PORT) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int = ICONA_BRIDGE_PORT,
+        random_ctp_ids: bool = True,
+    ) -> None:
         self._host = host
         self._port = port
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
         self._req_id: int = 8000  # start at 8000 like the TypeScript reference
+        # Random CTP connection ids / sequence numbers per session, like the
+        # official app. Set False to use the fixed values from comelit-client.
+        self._random_ctp_ids = random_ctp_ids
 
     # ------------------------------------------------------------------
     # Connection
@@ -410,7 +463,7 @@ class IconaBridgeClient:
     # ------------------------------------------------------------------
 
     def _unknown_open_door_msg(
-        self, req_id: int, vip_apt: str, vip_sub: int
+        self, req_id: int, vip_apt: str, vip_sub: int, ids: CtpIds
     ) -> bytes:
         """
         CTPP channel init message (getUnknownOpenDoorMessage in TypeScript).
@@ -419,8 +472,8 @@ class IconaBridgeClient:
         apt_sub = f"{vip_apt}{vip_sub}"
         return self._make_binary_packet(
             req_id,
-            bytes([0xC0, 0x18, 0x5C, 0x8B]),
-            bytes([0x2B, 0x73, 0x00, 0x11]),
+            bytes([0xC0, 0x18]) + struct.pack(">H", ids.conn_a),
+            bytes([ids.seq_a[0], ids.seq_a[1], 0x00, 0x11]),
             bytes([0x00, 0x40, 0xAC, 0x23]),
             _str_buf(apt_sub, null_terminated=True),
             bytes([0x10, 0x0E]),
@@ -437,6 +490,7 @@ class IconaBridgeClient:
         vip_apt: str,
         door_apt: str,
         output_index: int,
+        ids: CtpIds,
         confirm: bool = False,
     ) -> bytes:
         """
@@ -448,8 +502,8 @@ class IconaBridgeClient:
         return self._make_binary_packet(
             req_id,
             bytes([0x20 if confirm else 0x00]),
-            bytes([0x5C, 0x8B]),
-            bytes([0x2C, 0x74, 0x00, 0x00]),
+            struct.pack(">H", ids.conn_a),
+            bytes([ids.seq_a[0] + 1, ids.seq_a[1] + 1, 0x00, 0x00]),
             bytes([0xFF, 0xFF, 0xFF, 0xFF]),
             _str_buf(f"{vip_apt}{output_index}", null_terminated=True),
             _str_buf(door_apt),  # no null terminator here; explicit NULL follows
@@ -462,14 +516,15 @@ class IconaBridgeClient:
         vip_apt: str,
         door_apt: str,
         output_index: int,
+        ids: CtpIds,
     ) -> bytes:
         """
         Door-open init message (getInitOpenDoorMessage in TypeScript).
         """
         return self._make_binary_packet(
             req_id,
-            bytes([0xC0, 0x18, 0x70, 0xAB]),
-            bytes([0x29, 0x9F, 0x00, 0x0D]),
+            bytes([0xC0, 0x18]) + struct.pack(">H", ids.conn_b),
+            bytes([ids.seq_b[0], ids.seq_b[1], 0x00, 0x0D]),
             bytes([0x00, 0x2D]),
             _str_buf(door_apt, null_terminated=True),
             _NULL,
@@ -512,6 +567,8 @@ class IconaBridgeClient:
           7. Disconnect (channel not explicitly closed, like the TS reference)
         """
         additional = f"{vip_apt}{vip_sub}"
+        ids = CtpIds.random() if self._random_ctp_ids else CtpIds.fixed()
+        _LOGGER.debug("CTP ids for this session: %s", ids)
         ctpp_id = await self._open_channel("CTPP", additional)
 
         responses: list[dict] = []
@@ -523,19 +580,19 @@ class IconaBridgeClient:
                 responses.append(resp)
 
         # Step 2: CTPP init
-        await self._write(self._unknown_open_door_msg(ctpp_id, vip_apt, vip_sub))
+        await self._write(self._unknown_open_door_msg(ctpp_id, vip_apt, vip_sub, ids))
         await _collect("init#1")
         await _collect("init#2")
 
         # Steps 3-4
         await self._write(
-            self._open_door_msg(ctpp_id, vip_apt, door_apt, output_index, confirm=False)
+            self._open_door_msg(ctpp_id, vip_apt, door_apt, output_index, ids, confirm=False)
         )
         await self._write(
-            self._open_door_msg(ctpp_id, vip_apt, door_apt, output_index, confirm=True)
+            self._open_door_msg(ctpp_id, vip_apt, door_apt, output_index, ids, confirm=True)
         )
         await self._write(
-            self._init_open_door_msg(ctpp_id, vip_apt, door_apt, output_index)
+            self._init_open_door_msg(ctpp_id, vip_apt, door_apt, output_index, ids)
         )
 
         # Step 5
@@ -544,10 +601,10 @@ class IconaBridgeClient:
 
         # Steps 6: final open + confirm (fire-and-forget, no read)
         await self._write(
-            self._open_door_msg(ctpp_id, vip_apt, door_apt, output_index, confirm=False)
+            self._open_door_msg(ctpp_id, vip_apt, door_apt, output_index, ids, confirm=False)
         )
         await self._write(
-            self._open_door_msg(ctpp_id, vip_apt, door_apt, output_index, confirm=True)
+            self._open_door_msg(ctpp_id, vip_apt, door_apt, output_index, ids, confirm=True)
         )
 
         _LOGGER.info(
