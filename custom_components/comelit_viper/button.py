@@ -10,6 +10,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .client import ComelitError
 from .const import DOMAIN
 from .coordinator import ComelitViperCoordinator
 
@@ -49,7 +50,5 @@ class ComelitDoorButton(ButtonEntity):
         """Handle button press — open the door."""
         try:
             await self._coordinator.async_open_door()
-        except Exception as exc:
-            raise HomeAssistantError(
-                f"Failed to open door: {exc}"
-            ) from exc
+        except ComelitError as exc:
+            raise HomeAssistantError(f"Failed to open door: {exc}") from exc

@@ -4,15 +4,21 @@ Standalone test — run from the repo root:
     python test_client.py
 
 Connects to the Comelit MnWi, authenticates, fetches the door config,
-and opens the door. Edit HOST and TOKEN if needed.
+and (after confirmation) opens the door.
+
+Set the device IP and user token via environment variables:
+
+    COMELIT_HOST=192.168.1.X COMELIT_TOKEN=xxxx python test_client.py
 """
 
 import asyncio
 import logging
+import os
 import sys
+from pathlib import Path
 
 # Add the custom_components package to path so client.py is importable
-sys.path.insert(0, __file__.rsplit("\\", 1)[0])
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from custom_components.comelit_viper.client import (
     IconaBridgeClient,
@@ -24,12 +30,14 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
 )
 
-HOST = "10.168.168.44"
-PORT = 64100
-TOKEN = "3f81d40514486669fb62a43455676261"
+HOST = os.environ.get("COMELIT_HOST", "")
+PORT = int(os.environ.get("COMELIT_PORT", "64100"))
+TOKEN = os.environ.get("COMELIT_TOKEN", "")
 
 
 async def main() -> None:
+    if not HOST or not TOKEN:
+        sys.exit("Set COMELIT_HOST and COMELIT_TOKEN environment variables")
     client = IconaBridgeClient(HOST, PORT)
     try:
         print(f"Connecting to {HOST}:{PORT} …")

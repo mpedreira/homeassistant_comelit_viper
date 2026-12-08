@@ -1,10 +1,11 @@
 {
   "domain": "comelit_viper",
   "name": "Comelit VIPER",
-  "version": "0.1.0",
+  "codeowners": ["@mpedreira"],
   "config_flow": true,
-  "documentation": "https://github.com/mpedreira",
+  "documentation": "https://github.com/mpedreira/homeassistant_comelit_viper",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/mpedreira/homeassistant_comelit_viper/issues",
   "requirements": [],
-  "iot_class": "local_push",
-  "homeassistant": "2024.1.0"
+  "version": "0.2.0"
 }

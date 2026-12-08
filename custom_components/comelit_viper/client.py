@@ -32,6 +32,22 @@ _MSG_COMMAND = 0xabcd
 _MSG_END = 0x01ef
 
 
+class ComelitError(Exception):
+    """Base error for the Comelit VIPER client."""
+
+
+class ComelitConnectionError(ComelitError):
+    """The intercom could not be reached or the connection dropped."""
+
+
+class ComelitAuthError(ComelitError):
+    """The intercom rejected the user token."""
+
+
+class ComelitProtocolError(ComelitError):
+    """The intercom answered something unexpected."""
+
+
 def _str_buf(s: str, null_terminated: bool = False) -> bytes:
     """Convert ASCII string to bytes, optionally null-terminated."""
     b = s.encode("ascii")
@@ -109,10 +125,21 @@ class IconaBridgeClient:
     # ------------------------------------------------------------------
 
     async def connect(self) -> None:
-        self._reader, self._writer = await asyncio.wait_for(
-            asyncio.open_connection(self._host, self._port),
-            timeout=5.0,
-        )
+        try:
+            self._reader, self._writer = await asyncio.wait_for(
+                asyncio.open_connection(self._host, self._port),
+                timeout=5.0,
+            )
+        except asyncio.TimeoutError as exc:
+            raise ComelitConnectionError(
+                f"Intercom not reachable at {self._host}:{self._port} "
+                "(timed out after 5 s). Check that it is powered on and "
+                "connected to the network."
+            ) from exc
+        except OSError as exc:
+            raise ComelitConnectionError(
+                f"Intercom not reachable at {self._host}:{self._port}: {exc}"
+            ) from exc
         _LOGGER.debug("Connected to %s:%d", self._host, self._port)
 
     async def disconnect(self) -> None:
@@ -211,13 +238,22 @@ class IconaBridgeClient:
     # ------------------------------------------------------------------
 
     async def _write(self, data: bytes) -> None:
-        self._writer.write(data)
-        await self._writer.drain()
+        if self._writer is None:
+            raise ComelitConnectionError("Not connected to the intercom")
+        try:
+            self._writer.write(data)
+            await self._writer.drain()
+        except OSError as exc:
+            raise ComelitConnectionError(
+                f"Connection to {self._host}:{self._port} lost: {exc}"
+            ) from exc
 
     async def _read_response(
         self, timeout: float = 5.0, silent: bool = False
     ) -> Optional[dict]:
         """Read one frame from the server and decode it."""
+        if self._reader is None:
+            raise ComelitConnectionError("Not connected to the intercom")
         try:
             header = await asyncio.wait_for(
                 self._reader.readexactly(8), timeout=timeout
@@ -271,7 +307,7 @@ class IconaBridgeClient:
                 _LOGGER.warning("JSON decode error: %s", exc)
 
         # Binary door ack (type byte at body[1])
-        return {"type": "binary_ack", "req_id": req_id}
+        return {"type": "binary_ack", "req_id": req_id, "raw": body[:32].hex()}
 
     # ------------------------------------------------------------------
     # Channel management
@@ -284,7 +320,7 @@ class IconaBridgeClient:
         Open a protocol channel.
 
         Returns the req_id assigned to this channel.
-        Raises RuntimeError if the server doesn't confirm.
+        Raises ComelitConnectionError / ComelitProtocolError if the server doesn't confirm.
         """
         req_id = self._next_req_id()
         pkt = self._make_channel_open_packet(req_id, channel, additional_data)
@@ -293,7 +329,12 @@ class IconaBridgeClient:
         if resp and resp.get("type") == "binary" and resp.get("seq") == 2:
             _LOGGER.debug("Channel %s opened (req_id=%d)", channel, req_id)
             return req_id
-        raise RuntimeError(
+        if resp is None:
+            raise ComelitConnectionError(
+                f"Intercom at {self._host}:{self._port} did not answer when "
+                f"opening channel {channel}"
+            )
+        raise ComelitProtocolError(
             f"Failed to open channel {channel}: unexpected response {resp}"
         )
 
@@ -325,6 +366,7 @@ class IconaBridgeClient:
         Authenticate with the device using a user token.
 
         Returns response-code (200 = success).
+        Raises ComelitConnectionError / ComelitProtocolError on transport errors.
         """
         req_id = await self._open_channel("UAUT")
         msg = {
@@ -340,14 +382,14 @@ class IconaBridgeClient:
             await self._close_channel(current_seq=2)
             _LOGGER.debug("Auth response code: %d", code)
             return code
-        _LOGGER.error("Auth: unexpected response: %s", resp)
-        return 500
+        raise ComelitProtocolError(f"Auth: unexpected response: {resp}")
 
     async def get_config(self) -> Optional[dict]:
         """
         Request full device configuration (addressbooks=all).
 
-        Returns the parsed JSON response dict, or None on error.
+        Returns the parsed JSON response dict.
+        Raises ComelitProtocolError if the answer is not a JSON configuration.
         """
         req_id = await self._open_channel("UCFG")
         msg = {
@@ -361,8 +403,7 @@ class IconaBridgeClient:
         if resp and resp.get("type") == "json":
             await self._close_channel(current_seq=2)
             return resp["data"]
-        _LOGGER.error("get_config: unexpected response: %s", resp)
-        return None
+        raise ComelitProtocolError(f"get_config: unexpected response: {resp}")
 
     # ------------------------------------------------------------------
     # Binary door message builders
@@ -450,9 +491,13 @@ class IconaBridgeClient:
         door_apt: str,
         output_index: int,
         **_kwargs,
-    ) -> None:
+    ) -> int:
         """
         Open a door using the CTPP binary protocol.
+
+        Returns the number of frames the intercom sent back during the
+        sequence. The intercom does not send an explicit "door opened"
+        confirmation, so 0 is the only reliable sign that something is wrong.
 
         This is a direct port of IconaBridgeClient.openDoor() +
         openDoorInit() from icona-bridge-client.ts.
@@ -469,10 +514,18 @@ class IconaBridgeClient:
         additional = f"{vip_apt}{vip_sub}"
         ctpp_id = await self._open_channel("CTPP", additional)
 
+        responses: list[dict] = []
+
+        async def _collect(step: str) -> None:
+            resp = await self._read_response(timeout=2.0, silent=True)
+            _LOGGER.debug("open_door %s response: %s", step, resp)
+            if resp is not None:
+                responses.append(resp)
+
         # Step 2: CTPP init
         await self._write(self._unknown_open_door_msg(ctpp_id, vip_apt, vip_sub))
-        await self._read_response(timeout=2.0, silent=True)
-        await self._read_response(timeout=2.0, silent=True)
+        await _collect("init#1")
+        await _collect("init#2")
 
         # Steps 3-4
         await self._write(
@@ -486,8 +539,8 @@ class IconaBridgeClient:
         )
 
         # Step 5
-        await self._read_response(timeout=2.0, silent=True)
-        await self._read_response(timeout=2.0, silent=True)
+        await _collect("open#1")
+        await _collect("open#2")
 
         # Steps 6: final open + confirm (fire-and-forget, no read)
         await self._write(
@@ -498,8 +551,16 @@ class IconaBridgeClient:
         )
 
         _LOGGER.info(
-            "Door open sequence sent (door_apt=%s output_index=%d)",
+            "Door open sequence sent (door_apt=%s output_index=%d, "
+            "%d response frame(s) from intercom)",
             door_apt,
             output_index,
+            len(responses),
         )
+        if not responses:
+            _LOGGER.warning(
+                "Intercom did not answer any frame during the door-open "
+                "sequence; the door may not have opened"
+            )
         # Do NOT close CTPP channel explicitly (matches TypeScript reference behaviour)
+        return len(responses)

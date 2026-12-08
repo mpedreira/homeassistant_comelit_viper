@@ -9,6 +9,15 @@
           "port": "Port",
           "token": "User Token"
         }
+      },
+      "reconfigure": {
+        "title": "Comelit VIPER",
+        "description": "Update the IP address, port or user token of your Comelit intercom.",
+        "data": {
+          "host": "Host (IP address)",
+          "port": "Port",
+          "token": "User Token"
+        }
       }
     },
     "error": {
@@ -17,7 +26,9 @@
       "unknown": "Unexpected error. Check the logs."
     },
     "abort": {
-      "already_configured": "Device is already configured."
+      "already_configured": "Device is already configured.",
+      "reconfigure_successful": "Reconfiguration was successful.",
+      "wrong_device": "This IP address belongs to a different intercom than the one configured."
     }
   },
   "entity": {
