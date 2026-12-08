@@ -32,6 +32,7 @@ _HEADER_MAGIC = bytes([0x00, 0x06])
 _NULL = bytes([0x00])
 _MSG_COMMAND = 0xabcd
 _MSG_END = 0x01ef
+_CSP_RELEASE = 0x0E  # CSP message type byte (payload[1]); payload[2] = cause
 
 
 class ComelitError(Exception):
@@ -108,10 +109,9 @@ class CtpIds:
     CTP header (from libvipcomelit.so, Comelit app 7.5.2):
         [flags][0x18][conn_id BE2][our_seq][peer_seq][payload_len BE2]
 
-    conn_a is the "registration" connection (connect + acks),
-    conn_b the connection that carries the open-door command.
-    Acks on conn_a use seq_a + 1 on both bytes, which is the relation the
-    original captured values (2B 73 -> 2C 74) have.
+    conn_a is the "registration" connection, conn_b the connection that
+    carries the open-door command. Acks are derived from the intercom's
+    own frames (see _ctp_ack_msg), not from these values.
     """
 
     conn_a: int
@@ -136,7 +136,6 @@ class CtpIds:
                     return value
 
         def seq() -> tuple[int, int]:
-            # stay below 0xFF so the +1 used by acks never wraps
             return (rnd.randint(0x01, 0xFD), rnd.randint(0x01, 0xFD))
 
         conn_a = conn()
@@ -360,7 +359,7 @@ class IconaBridgeClient:
                 _LOGGER.warning("JSON decode error: %s", exc)
 
         # Binary door ack (type byte at body[1])
-        return {"type": "binary_ack", "req_id": req_id, "raw": body[:32].hex()}
+        return {"type": "binary_ack", "req_id": req_id, "body": body}
 
     # ------------------------------------------------------------------
     # Channel management
@@ -484,30 +483,49 @@ class IconaBridgeClient:
             _NULL,
         )
 
-    def _open_door_msg(
-        self,
-        req_id: int,
-        vip_apt: str,
-        door_apt: str,
-        output_index: int,
-        ids: CtpIds,
-        confirm: bool = False,
-    ) -> bytes:
+    @staticmethod
+    def _parse_ctp(body: bytes) -> Optional[dict]:
         """
-        Door-open trigger message (getOpenDoorMessage in TypeScript).
+        Parse a CTP frame carried on the CTPP channel.
 
-        confirm=False → first byte 0x00 (OPEN_DOOR low byte = 0x1800 & 0xFF)
-        confirm=True  → first byte 0x20 (OPEN_DOOR_CONFIRM low byte = 0x1820 & 0xFF)
+        Layout (libvipcomelit.so, Comelit app 7.5.2):
+          [flags][0x18][conn BE2][seq][ack][len BE2][payload][pad to 4]
+          [FF FF FF FF][addr1 (10)][addr2 (10)]
+
+        flags 0x40 = frame carries data (must be acknowledged),
+        0x80 = first frame of a connection. The intercom answers on our
+        connection id with bit 15 toggled.
+        """
+        if len(body) < 8 or body[1] != 0x18:
+            return None
+        length = struct.unpack_from(">H", body, 6)[0]
+        tail = 8 + length + (-length % 4)
+        if len(body) < tail + 4 + 20 or body[tail:tail + 4] != b"\xff\xff\xff\xff":
+            return None
+        return {
+            "flags": body[0],
+            "conn": struct.unpack_from(">H", body, 2)[0],
+            "seq": body[4],
+            "ack": body[5],
+            "payload": body[8:8 + length],
+            "addr1": body[tail + 4:tail + 14],
+            "addr2": body[tail + 14:tail + 24],
+        }
+
+    def _ctp_ack_msg(self, req_id: int, our_conn: int, rx: dict) -> bytes:
+        """
+        Acknowledge a CTP data frame, the way the official app does:
+        flags 0x00, our connection id, seq = what the peer expects next
+        from us, ack = peer seq + 1, no payload, addresses swapped.
         """
         return self._make_binary_packet(
             req_id,
-            bytes([0x20 if confirm else 0x00]),
-            struct.pack(">H", ids.conn_a),
-            bytes([ids.seq_a[0] + 1, ids.seq_a[1] + 1, 0x00, 0x00]),
-            bytes([0xFF, 0xFF, 0xFF, 0xFF]),
-            _str_buf(f"{vip_apt}{output_index}", null_terminated=True),
-            _str_buf(door_apt),  # no null terminator here; explicit NULL follows
-            _NULL,
+            bytes([0x00, 0x18]),
+            struct.pack(">H", our_conn),
+            bytes([rx["ack"], (rx["seq"] + 1) & 0xFF, 0x00, 0x00]),
+            b"\xff\xff\xff\xff",
+            rx["addr2"],
+            rx["addr1"],
         )
 
     def _init_open_door_msg(
@@ -539,6 +557,51 @@ class IconaBridgeClient:
     # Door open
     # ------------------------------------------------------------------
 
+    async def _ctp_exchange(
+        self,
+        req_id: int,
+        our_conns: tuple[int, ...],
+        step: str,
+        deadline: float,
+        quiet: float,
+        data_frames: Optional[list] = None,
+    ) -> int:
+        """
+        Read CTP frames until `deadline` seconds pass, or until a data frame
+        has been acknowledged and nothing else arrives for `quiet` seconds.
+        Every data frame addressed to one of our connections is acknowledged
+        and, if data_frames is given, appended to it as (our_conn, frame).
+        Returns the number of frames received.
+        """
+        loop = asyncio.get_running_loop()
+        end = loop.time() + deadline
+        received = 0
+        acked = False
+        while True:
+            remaining = end - loop.time()
+            if remaining <= 0:
+                break
+            timeout = min(remaining, quiet) if acked else remaining
+            resp = await self._read_response(timeout=timeout, silent=True)
+            if resp is None:
+                break
+            received += 1
+            rx = self._parse_ctp(resp.get("body", b""))
+            _LOGGER.debug("open_door %s frame: %s", step, rx or resp)
+            if rx is None or not rx["flags"] & 0x40:
+                continue
+            conn = next(
+                (c for c in our_conns if rx["conn"] in (c, c ^ 0x8000)), None
+            )
+            if conn is None:
+                _LOGGER.debug("Ignoring data frame for unknown conn %04x", rx["conn"])
+                continue
+            await self._write(self._ctp_ack_msg(req_id, conn, rx))
+            acked = True
+            if data_frames is not None:
+                data_frames.append((conn, rx))
+        return received
+
     async def open_door(
         self,
         vip_apt: str,
@@ -551,73 +614,71 @@ class IconaBridgeClient:
         Open a door using the CTPP binary protocol.
 
         Returns the number of frames the intercom sent back during the
-        sequence. The intercom does not send an explicit "door opened"
-        confirmation, so 0 is the only reliable sign that something is wrong.
+        sequence.
 
-        This is a direct port of IconaBridgeClient.openDoor() +
-        openDoorInit() from icona-bridge-client.ts.
+        The intercom closes the open-door command with a CSP RELEASE
+        (payload 00 0E <cause>), as handled by opendoor_run() in the official
+        app. cause 0 means the command was accepted; any other cause raises
+        ComelitProtocolError. If no RELEASE arrives, a warning is logged.
 
-        Sequence:
+        Sequence (matches the official app's CTP handling):
           1. Open CTPP channel with additionalData = vip_apt + str(vip_sub)
-          2. Send CTPP init message, read 2 responses
-          3. Send open_door (false) + open_door (true)
-          4. Send init_open_door
-          5. Read 2 responses
-          6. Send open_door (false) + open_door (true)  [fire-and-forget]
-          7. Disconnect (channel not explicitly closed, like the TS reference)
+          2. Register on connection A; ack the intercom's data reply
+          3. Send the open-door command (CSP 0x2D) on connection B
+          4. Ack whatever the intercom answers on A or B
+          5. Disconnect (channel not explicitly closed, like the TS reference)
         """
         additional = f"{vip_apt}{vip_sub}"
         ids = CtpIds.random() if self._random_ctp_ids else CtpIds.fixed()
         _LOGGER.debug("CTP ids for this session: %s", ids)
         ctpp_id = await self._open_channel("CTPP", additional)
+        conns = (ids.conn_a, ids.conn_b)
 
-        responses: list[dict] = []
-
-        async def _collect(step: str) -> None:
-            resp = await self._read_response(timeout=2.0, silent=True)
-            _LOGGER.debug("open_door %s response: %s", step, resp)
-            if resp is not None:
-                responses.append(resp)
-
-        # Step 2: CTPP init
+        # Step 2: registration on connection A
         await self._write(self._unknown_open_door_msg(ctpp_id, vip_apt, vip_sub, ids))
-        await _collect("init#1")
-        await _collect("init#2")
+        received = await self._ctp_exchange(
+            ctpp_id, conns, "register", deadline=2.0, quiet=0.0
+        )
 
-        # Steps 3-4
-        await self._write(
-            self._open_door_msg(ctpp_id, vip_apt, door_apt, output_index, ids, confirm=False)
-        )
-        await self._write(
-            self._open_door_msg(ctpp_id, vip_apt, door_apt, output_index, ids, confirm=True)
-        )
+        # Step 3: open-door command on connection B
         await self._write(
             self._init_open_door_msg(ctpp_id, vip_apt, door_apt, output_index, ids)
         )
-
-        # Step 5
-        await _collect("open#1")
-        await _collect("open#2")
-
-        # Steps 6: final open + confirm (fire-and-forget, no read)
-        await self._write(
-            self._open_door_msg(ctpp_id, vip_apt, door_apt, output_index, ids, confirm=False)
+        # Step 4
+        door_frames: list = []
+        received += await self._ctp_exchange(
+            ctpp_id, conns, "open", deadline=3.0, quiet=0.5, data_frames=door_frames
         )
-        await self._write(
-            self._open_door_msg(ctpp_id, vip_apt, door_apt, output_index, ids, confirm=True)
+        release_cause = next(
+            (
+                rx["payload"][2]
+                for conn, rx in door_frames
+                if conn == ids.conn_b
+                and len(rx["payload"]) >= 3
+                and rx["payload"][1] == _CSP_RELEASE
+            ),
+            None,
         )
 
-        _LOGGER.info(
-            "Door open sequence sent (door_apt=%s output_index=%d, "
-            "%d response frame(s) from intercom)",
-            door_apt,
-            output_index,
-            len(responses),
-        )
-        if not responses:
+        if release_cause is not None and release_cause != 0:
+            raise ComelitProtocolError(
+                f"Intercom refused to open door {door_apt} output "
+                f"{output_index} (release cause 0x{release_cause:02x})"
+            )
+        if release_cause == 0:
+            _LOGGER.info(
+                "Door opened: intercom confirmed (door_apt=%s output_index=%d)",
+                door_apt,
+                output_index,
+            )
+        else:
             _LOGGER.warning(
-                "Intercom did not answer any frame during the door-open "
-                "sequence; the door may not have opened"
+                "Door open command sent (door_apt=%s output_index=%d) but the "
+                "intercom did not confirm it (%d frame(s) received); the door "
+                "may not have opened",
+                door_apt,
+                output_index,
+                received,
             )
         # Do NOT close CTPP channel explicitly (matches TypeScript reference behaviour)
-        return len(responses)
+        return received
